@@ -455,6 +455,22 @@ class VkRentMonitor:
 
         return fresh
 
+    def mark_post_sent(self, post: RentalPost) -> None:
+        state = self.load_state()
+        seen_phones = set(state.get("seen_phones", []))
+        seen_posts = set(state.get("seen_posts", []))
+        seen_hashes = set(state.get("seen_text_hashes", []))
+
+        seen_posts.add(post.post_key)
+        seen_hashes.add(self.text_fingerprint(post.text, post.phones))
+        seen_phones.update(post.phones)
+
+        state["seen_phones"] = sorted(seen_phones)
+        state["seen_posts"] = sorted(seen_posts)
+        state["seen_text_hashes"] = sorted(seen_hashes)
+        state["last_run"] = int(time.time())
+        self.save_state(state)
+
     def mark_posts_sent(self, posts: list[RentalPost]) -> None:
         state = self.load_state()
         seen_phones = set(state.get("seen_phones", []))
@@ -474,24 +490,36 @@ class VkRentMonitor:
 
     def send_telegram_message(self, text: str) -> None:
         url = TELEGRAM_API_URL.format(token=self.telegram_token, method="sendMessage")
-        response = self.session.post(
-            url,
-            json={
-                "chat_id": self.chat_id,
-                "text": text,
-                "disable_web_page_preview": False,
-            },
-            timeout=30,
-        )
-        payload = response.json()
-        if response.status_code != 200 or not payload.get("ok"):
+        for attempt in range(6):
+            response = self.session.post(
+                url,
+                json={
+                    "chat_id": self.chat_id,
+                    "text": text,
+                    "disable_web_page_preview": False,
+                },
+                timeout=30,
+            )
+            payload = response.json()
+            if response.status_code == 200 and payload.get("ok"):
+                return
+
             description = payload.get("description", response.text)
+            if "retry after" in description.lower():
+                match = re.search(r"retry after (\d+)", description, re.IGNORECASE)
+                delay = int(match.group(1)) + 1 if match else 5
+                print(f"Лимит Telegram, ждём {delay} сек...")
+                time.sleep(delay)
+                continue
+
             raise RuntimeError(
                 "Не удалось отправить сообщение в Telegram: "
                 f"{description}. "
                 "Если это личный чат — напишите боту /start. "
                 "Если это группа — добавьте бота в группу и укажите chat_id вида -100..."
             )
+
+        raise RuntimeError("Не удалось отправить сообщение в Telegram после нескольких попыток")
 
     def format_post_message(self, post: RentalPost) -> str:
         published = datetime.fromtimestamp(post.published_at, tz=timezone.utc).astimezone()
@@ -529,10 +557,8 @@ class VkRentMonitor:
 
         for post in new_posts:
             self.send_telegram_message(self.format_post_message(post))
-            time.sleep(0.5)
-
-        if new_posts:
-            self.mark_posts_sent(new_posts)
+            self.mark_post_sent(post)
+            time.sleep(1.5)
 
         return len(new_posts)
 
