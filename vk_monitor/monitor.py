@@ -11,7 +11,6 @@ import hashlib
 import json
 import os
 import re
-import sys
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -21,37 +20,19 @@ from typing import Any
 import requests
 from dotenv import load_dotenv
 
+from groups_config import (
+    GROUP_DISCOVERY_QUERIES,
+    GROUP_SKIP_HINTS,
+    RENTAL_GROUP_HINTS,
+    SEARCH_QUERIES,
+    TYUMEN_GROUP_HINTS,
+    VK_GROUPS,
+)
+
 BASE_DIR = Path(__file__).resolve().parent
 STATE_FILE = BASE_DIR / "state.json"
 VK_API_URL = "https://api.vk.ru/method/"
 TELEGRAM_API_URL = "https://api.telegram.org/bot{token}/{method}"
-
-VK_GROUPS = [
-    "arenda.tyumen",
-    "club30866030",
-    "arendakvartirtumenbezposrednikov",
-    "noagent72",
-    "no_agent_tmn",
-    "arenda00001",
-    "club140758534",
-    "club14002106",
-    "tmn.rent",
-    "club53551616",
-    "club155955020",
-    "club31554429",
-    "public196295129",
-    "club22560804",
-]
-
-SEARCH_QUERIES = [
-    "сдам квартиру Тюмень",
-    "сдаю квартиру Тюмень",
-    "сдам дом Тюмень",
-    "сдается квартира Тюмень",
-    "сдаётся квартира Тюмень",
-    "аренда квартира Тюмень собственник",
-    "сдам комнату Тюмень",
-]
 
 INCLUDE_KEYWORDS = (
     "сдам",
@@ -88,7 +69,21 @@ EXCLUDE_KEYWORDS = (
     "суточно",
     "почасов",
     "командиров",
+    "риелтор",
+    "риэлтор",
+    "realtor",
+    "агентство",
+    "комиссия агент",
+    "пропала кошка",
+    "пропал кот",
+    "потерялся",
+    "потерялась",
+    "сургут",
+    "ижевск",
+    "екатеринбург",
 )
+
+REALTOR_AUTHOR_HINTS = ("риелтор", "риэлтор", "realtor", "агент", "риелт", "недвижимость")
 
 PHONE_PATTERN = re.compile(
     r"(?:\+7|8|7)[\s\-]?\(?\d{3}\)?[\s\-]?\d{3}[\s\-]?\d{2}[\s\-]?\d{2}"
@@ -122,6 +117,70 @@ class VkRentMonitor:
         self.session = requests.Session()
         self.group_meta: dict[int, dict[str, str]] = {}
         self.monitored_group_ids: set[int] = set()
+        self.group_screen_names: set[str] = set()
+
+    def discover_groups(self) -> list[str]:
+        discovered: set[str] = set(VK_GROUPS)
+        for query in GROUP_DISCOVERY_QUERIES:
+            for offset in (0, 100):
+                try:
+                    response = self.vk_call(
+                        "groups.search",
+                        q=query,
+                        type="group",
+                        count=100,
+                        offset=offset,
+                    )
+                except RuntimeError as error:
+                    print(f"Предупреждение: groups.search [{query}]: {error}")
+                    break
+
+                for group in response.get("items", []):
+                    screen_name = group.get("screen_name", "")
+                    if not screen_name or not self.is_rental_group(group):
+                        continue
+                    discovered.add(screen_name)
+        return sorted(discovered)
+
+    @staticmethod
+    def is_rental_group(group: dict[str, Any]) -> bool:
+        text = " ".join(
+            [
+                group.get("name", ""),
+                group.get("screen_name", ""),
+                group.get("description", ""),
+            ]
+        ).lower()
+        if any(hint in text for hint in GROUP_SKIP_HINTS):
+            return False
+        has_tyumen = any(hint in text for hint in TYUMEN_GROUP_HINTS)
+        has_rental = any(hint in text for hint in RENTAL_GROUP_HINTS)
+        return has_tyumen and has_rental
+
+    def resolve_groups(self) -> list[int]:
+        self.group_screen_names = set(self.discover_groups())
+        resolved: list[int] = []
+        groups_list = sorted(self.group_screen_names)
+
+        for index in range(0, len(groups_list), 400):
+            chunk = groups_list[index : index + 400]
+            try:
+                response = self.vk_call("groups.getById", group_ids=",".join(chunk))
+            except RuntimeError as error:
+                print(f"Предупреждение: не удалось получить группы: {error}")
+                continue
+
+            groups = response.get("groups", response if isinstance(response, list) else [])
+            for group in groups:
+                group_id = int(group["id"])
+                resolved.append(group_id)
+                self.monitored_group_ids.add(group_id)
+                self.group_meta[group_id] = {
+                    "name": group.get("name", f"club{group_id}"),
+                    "screen_name": group.get("screen_name", f"club{group_id}"),
+                }
+        print(f"Подключено групп: {len(resolved)}")
+        return resolved
 
     def vk_call(self, method: str, **params: Any) -> dict[str, Any]:
         payload = {
@@ -138,27 +197,6 @@ class VkRentMonitor:
             )
         time.sleep(0.35)
         return data["response"]
-
-    def resolve_groups(self) -> list[int]:
-        resolved: list[int] = []
-        for index in range(0, len(VK_GROUPS), 400):
-            chunk = VK_GROUPS[index : index + 400]
-            try:
-                response = self.vk_call("groups.getById", group_ids=",".join(chunk))
-            except RuntimeError as error:
-                print(f"Предупреждение: не удалось получить группы {chunk}: {error}")
-                continue
-
-            groups = response.get("groups", response if isinstance(response, list) else [])
-            for group in groups:
-                group_id = int(group["id"])
-                resolved.append(group_id)
-                self.monitored_group_ids.add(group_id)
-                self.group_meta[group_id] = {
-                    "name": group.get("name", f"club{group_id}"),
-                    "screen_name": group.get("screen_name", f"club{group_id}"),
-                }
-        return resolved
 
     @staticmethod
     def normalize_phone(raw_phone: str) -> str | None:
@@ -243,6 +281,11 @@ class VkRentMonitor:
         if not phones:
             return None
 
+        author_name = self.build_author_name(post, profiles, groups)
+        author_lower = author_name.lower()
+        if any(hint in author_lower for hint in REALTOR_AUTHOR_HINTS):
+            return None
+
         owner_id = int(post.get("owner_id", 0))
         post_id = int(post["id"])
         group_name, screen_name = self.group_label(owner_id, groups)
@@ -253,7 +296,7 @@ class VkRentMonitor:
             post_key=f"{owner_id}_{post_id}",
             group_name=group_name,
             group_screen_name=screen_name,
-            author_name=self.build_author_name(post, profiles, groups),
+            author_name=author_name,
             phones=phones,
             text=text,
             post_url=f"https://vk.ru/wall{owner_id}_{post_id}",
@@ -261,60 +304,89 @@ class VkRentMonitor:
         )
 
     def fetch_wall_posts(self, group_id: int, wall_filter: str) -> list[dict[str, Any]]:
-        try:
-            response = self.vk_call(
-                "wall.get",
-                owner_id=-group_id,
-                count=100,
-                filter=wall_filter,
-                extended=1,
-            )
-        except RuntimeError as error:
-            print(f"Предупреждение: wall.get {group_id} [{wall_filter}]: {error}")
-            return []
-
-        profiles = {int(item["id"]): item for item in response.get("profiles", [])}
-        groups = {int(item["id"]): item for item in response.get("groups", [])}
         min_ts = int(time.time()) - self.hours_window * 3600
         posts: list[dict[str, Any]] = []
+        offset = 0
 
-        for item in response.get("items", []):
-            if item.get("date", 0) < min_ts:
-                continue
-            rental_post = self.post_from_item(
-                item,
-                profiles,
-                groups,
-                source_hint=self.group_meta.get(group_id, {}).get("screen_name", ""),
-            )
-            if rental_post:
-                posts.append({"rental": rental_post})
+        while offset < 300:
+            try:
+                response = self.vk_call(
+                    "wall.get",
+                    owner_id=-group_id,
+                    count=100,
+                    offset=offset,
+                    filter=wall_filter,
+                    extended=1,
+                )
+            except RuntimeError as error:
+                print(f"Предупреждение: wall.get {group_id} [{wall_filter}]: {error}")
+                break
+
+            items = response.get("items", [])
+            if not items:
+                break
+
+            profiles = {int(item["id"]): item for item in response.get("profiles", [])}
+            groups = {int(item["id"]): item for item in response.get("groups", [])}
+
+            for item in items:
+                if item.get("date", 0) < min_ts:
+                    continue
+                rental_post = self.post_from_item(
+                    item,
+                    profiles,
+                    groups,
+                    source_hint=self.group_meta.get(group_id, {}).get("screen_name", ""),
+                )
+                if rental_post:
+                    posts.append({"rental": rental_post})
+
+            if items[-1].get("date", 0) < min_ts or len(items) < 100:
+                break
+            offset += 100
 
         return posts
 
     def fetch_search_posts(self, query: str) -> list[RentalPost]:
-        try:
-            response = self.vk_call(
-                "newsfeed.search",
-                q=query,
-                count=100,
-                extended=1,
-            )
-        except RuntimeError as error:
-            print(f"Предупреждение: newsfeed.search [{query}]: {error}")
-            return []
-
-        profiles = {int(item["id"]): item for item in response.get("profiles", [])}
-        groups = {int(item["id"]): item for item in response.get("groups", [])}
         min_ts = int(time.time()) - self.hours_window * 3600
         posts: list[RentalPost] = []
+        start_from: str | None = None
 
-        for item in response.get("items", []):
-            if item.get("date", 0) < min_ts:
-                continue
-            rental_post = self.post_from_item(item, profiles, groups, source_hint="поиск ВК")
-            if rental_post:
-                posts.append(rental_post)
+        for _ in range(10):
+            params: dict[str, Any] = {
+                "q": query,
+                "count": 200,
+                "extended": 1,
+            }
+            if start_from:
+                params["start_from"] = start_from
+
+            try:
+                response = self.vk_call("newsfeed.search", **params)
+            except RuntimeError as error:
+                print(f"Предупреждение: newsfeed.search [{query}]: {error}")
+                break
+
+            items = response.get("items", [])
+            if not items:
+                break
+
+            profiles = {int(item["id"]): item for item in response.get("profiles", [])}
+            groups = {int(item["id"]): item for item in response.get("groups", [])}
+
+            for item in items:
+                if item.get("date", 0) < min_ts:
+                    continue
+                rental_post = self.post_from_item(item, profiles, groups, source_hint="поиск ВК")
+                if rental_post:
+                    posts.append(rental_post)
+
+            if items[-1].get("date", 0) < min_ts:
+                break
+
+            start_from = response.get("next_from")
+            if not start_from:
+                break
 
         return posts
 
@@ -323,7 +395,7 @@ class VkRentMonitor:
         unique: dict[str, RentalPost] = {}
 
         for group_id in sorted(self.monitored_group_ids):
-            for wall_filter in ("others", "suggests", "all"):
+            for wall_filter in ("others", "suggests", "owner"):
                 for entry in self.fetch_wall_posts(group_id, wall_filter):
                     post = entry["rental"]
                     unique[post.post_key] = post
@@ -448,6 +520,13 @@ class VkRentMonitor:
                 print(post.text[:300])
             return len(new_posts)
 
+        if new_posts:
+            self.send_telegram_message(
+                f"📬 Найдено {len(new_posts)} новых лидов за {self.hours_window // 24} дн. "
+                f"({self.hours_window} ч.) от собственников с телефоном."
+            )
+            time.sleep(0.5)
+
         for post in new_posts:
             self.send_telegram_message(self.format_post_message(post))
             time.sleep(0.5)
@@ -516,9 +595,17 @@ def main() -> None:
         action="store_true",
         help="Проверить подключение Telegram",
     )
+    parser.add_argument(
+        "--hours",
+        type=int,
+        default=None,
+        help="Окно поиска в часах (по умолчанию из HOURS_WINDOW)",
+    )
     args = parser.parse_args()
 
     vk_token, telegram_token, chat_id, hours_window = load_config()
+    if args.hours is not None:
+        hours_window = args.hours
 
     if args.check_telegram:
         check_telegram(telegram_token, chat_id)
