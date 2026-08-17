@@ -100,6 +100,7 @@ class RentalPost:
     text: str
     post_url: str
     published_at: int
+    photo_urls: list[str]
 
 
 class VkRentMonitor:
@@ -234,6 +235,23 @@ class VkRentMonitor:
     def format_phone(phone: str) -> str:
         return f"+7 ({phone[1:4]}) {phone[4:7]}-{phone[7:9]}-{phone[9:11]}"
 
+    @staticmethod
+    def extract_photo_urls(post: dict[str, Any], limit: int = 2) -> list[str]:
+        urls: list[str] = []
+        for attachment in post.get("attachments", []):
+            if attachment.get("type") != "photo":
+                continue
+            sizes = attachment.get("photo", {}).get("sizes", [])
+            if not sizes:
+                continue
+            best = max(sizes, key=lambda size: size.get("width", 0) * size.get("height", 0))
+            url = best.get("url") or best.get("src")
+            if url and url not in urls:
+                urls.append(url)
+            if len(urls) >= limit:
+                break
+        return urls
+
     def build_author_name(
         self,
         post: dict[str, Any],
@@ -301,6 +319,7 @@ class VkRentMonitor:
             text=text,
             post_url=f"https://vk.ru/wall{owner_id}_{post_id}",
             published_at=int(post["date"]),
+            photo_urls=self.extract_photo_urls(post, limit=2),
         )
 
     def fetch_wall_posts(self, group_id: int, wall_filter: str) -> list[dict[str, Any]]:
@@ -428,7 +447,10 @@ class VkRentMonitor:
             normalized += "|" + "|".join(sorted(phones))
         return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
-    def filter_new_posts(self, posts: list[RentalPost]) -> list[RentalPost]:
+    def filter_new_posts(self, posts: list[RentalPost], ignore_state: bool = False) -> list[RentalPost]:
+        if ignore_state:
+            return self.dedupe_batch(posts)
+
         state = self.load_state()
         seen_phones = set(state.get("seen_phones", []))
         seen_posts = set(state.get("seen_posts", []))
@@ -449,6 +471,24 @@ class VkRentMonitor:
             if any(phone in seen_phones or phone in batch_phones for phone in post.phones):
                 continue
 
+            fresh.append(post)
+            batch_phones.update(post.phones)
+            batch_hashes.add(fingerprint)
+
+        return fresh
+
+    @staticmethod
+    def dedupe_batch(posts: list[RentalPost]) -> list[RentalPost]:
+        fresh: list[RentalPost] = []
+        batch_phones: set[str] = set()
+        batch_hashes: set[str] = set()
+
+        for post in posts:
+            fingerprint = VkRentMonitor.text_fingerprint(post.text, post.phones)
+            if fingerprint in batch_hashes:
+                continue
+            if any(phone in batch_phones for phone in post.phones):
+                continue
             fresh.append(post)
             batch_phones.update(post.phones)
             batch_hashes.add(fingerprint)
@@ -488,23 +528,15 @@ class VkRentMonitor:
         state["last_run"] = int(time.time())
         self.save_state(state)
 
-    def send_telegram_message(self, text: str) -> None:
-        url = TELEGRAM_API_URL.format(token=self.telegram_token, method="sendMessage")
+    def telegram_request(self, method: str, payload: dict[str, Any]) -> dict[str, Any]:
+        url = TELEGRAM_API_URL.format(token=self.telegram_token, method=method)
         for attempt in range(6):
-            response = self.session.post(
-                url,
-                json={
-                    "chat_id": self.chat_id,
-                    "text": text,
-                    "disable_web_page_preview": False,
-                },
-                timeout=30,
-            )
-            payload = response.json()
-            if response.status_code == 200 and payload.get("ok"):
-                return
+            response = self.session.post(url, json=payload, timeout=60)
+            data = response.json()
+            if response.status_code == 200 and data.get("ok"):
+                return data
 
-            description = payload.get("description", response.text)
+            description = data.get("description", response.text)
             if "retry after" in description.lower():
                 match = re.search(r"retry after (\d+)", description, re.IGNORECASE)
                 delay = int(match.group(1)) + 1 if match else 5
@@ -512,16 +544,57 @@ class VkRentMonitor:
                 time.sleep(delay)
                 continue
 
-            raise RuntimeError(
-                "Не удалось отправить сообщение в Telegram: "
-                f"{description}. "
-                "Если это личный чат — напишите боту /start. "
-                "Если это группа — добавьте бота в группу и укажите chat_id вида -100..."
+            raise RuntimeError(f"Ошибка Telegram API ({method}): {description}")
+
+        raise RuntimeError(f"Не удалось выполнить {method} в Telegram после нескольких попыток")
+
+    def send_telegram_message(self, text: str) -> None:
+        for chunk in self.split_telegram_text(text):
+            self.telegram_request(
+                "sendMessage",
+                {
+                    "chat_id": self.chat_id,
+                    "text": chunk,
+                    "disable_web_page_preview": False,
+                },
             )
 
-        raise RuntimeError("Не удалось отправить сообщение в Telegram после нескольких попыток")
+    @staticmethod
+    def split_telegram_text(text: str, max_len: int = 4000) -> list[str]:
+        if len(text) <= max_len:
+            return [text]
 
-    def format_post_message(self, post: RentalPost) -> str:
+        chunks: list[str] = []
+        current = ""
+        for paragraph in text.split("\n"):
+            candidate = f"{current}\n{paragraph}".strip() if current else paragraph
+            if len(candidate) <= max_len:
+                current = candidate
+                continue
+            if current:
+                chunks.append(current)
+            while len(paragraph) > max_len:
+                chunks.append(paragraph[:max_len])
+                paragraph = paragraph[max_len:]
+            current = paragraph
+        if current:
+            chunks.append(current)
+        return chunks
+
+    def send_telegram_photos(self, photo_urls: list[str]) -> None:
+        if not photo_urls:
+            return
+
+        media = [{"type": "photo", "media": url} for url in photo_urls[:2]]
+        self.telegram_request(
+            "sendMediaGroup",
+            {
+                "chat_id": self.chat_id,
+                "media": media,
+            },
+        )
+
+    def format_post_header(self, post: RentalPost) -> str:
         published = datetime.fromtimestamp(post.published_at, tz=timezone.utc).astimezone()
         phones = ", ".join(self.format_phone(phone) for phone in post.phones)
 
@@ -534,9 +607,18 @@ class VkRentMonitor:
             f"🔗 {post.post_url}"
         )
 
-    def run(self, dry_run: bool = False) -> int:
+    def format_post_message(self, post: RentalPost) -> str:
+        return f"{self.format_post_header(post)}\n\n{post.text.strip()}"
+
+    def send_telegram_post(self, post: RentalPost) -> None:
+        if post.photo_urls:
+            self.send_telegram_photos(post.photo_urls)
+            time.sleep(0.8)
+        self.send_telegram_message(self.format_post_message(post))
+
+    def run(self, dry_run: bool = False, resend_all: bool = False) -> int:
         posts = self.collect_posts()
-        new_posts = self.filter_new_posts(posts)
+        new_posts = self.filter_new_posts(posts, ignore_state=resend_all)
 
         print(f"Найдено за {self.hours_window} ч.: {len(posts)}")
         print(f"Новых к отправке: {len(new_posts)}")
@@ -545,20 +627,27 @@ class VkRentMonitor:
             for post in new_posts:
                 print("-" * 60)
                 print(self.format_post_message(post))
-                print(post.text[:300])
+                if post.photo_urls:
+                    print("Фото:", ", ".join(post.photo_urls))
             return len(new_posts)
 
         if new_posts:
+            label = "повторная рассылка" if resend_all else "новых лидов"
             self.send_telegram_message(
-                f"📬 Найдено {len(new_posts)} новых лидов за {self.hours_window // 24} дн. "
-                f"({self.hours_window} ч.) от собственников с телефоном."
+                f"📬 {label.capitalize()}: {len(new_posts)} объявлений за "
+                f"{self.hours_window // 24} дн. ({self.hours_window} ч.) "
+                f"от собственников с телефоном."
             )
-            time.sleep(0.5)
+            time.sleep(0.8)
 
         for post in new_posts:
-            self.send_telegram_message(self.format_post_message(post))
-            self.mark_post_sent(post)
-            time.sleep(1.5)
+            self.send_telegram_post(post)
+            if not resend_all:
+                self.mark_post_sent(post)
+            time.sleep(2)
+
+        if resend_all and new_posts:
+            self.mark_posts_sent(new_posts)
 
         return len(new_posts)
 
@@ -627,6 +716,11 @@ def main() -> None:
         default=None,
         help="Окно поиска в часах (по умолчанию из HOURS_WINDOW)",
     )
+    parser.add_argument(
+        "--resend-all",
+        action="store_true",
+        help="Отправить все объявления за период, игнорируя ранее отправленные",
+    )
     args = parser.parse_args()
 
     vk_token, telegram_token, chat_id, hours_window = load_config()
@@ -643,7 +737,7 @@ def main() -> None:
         chat_id=chat_id,
         hours_window=hours_window,
     )
-    sent_count = monitor.run(dry_run=args.dry_run)
+    sent_count = monitor.run(dry_run=args.dry_run, resend_all=args.resend_all)
     print(f"Готово. Отправлено: {sent_count}")
 
 
